@@ -32,6 +32,7 @@ let package = Package(
             ],
             publicHeadersPath: "include",
             cSettings: [
+                .define("AS_INITIALIZE_FRAMEWORK_MANUALLY", to: "1"),
                 .define("AS_PIN_REMOTE_IMAGE", to: "1"),
                 .define("AS_USE_VIDEO", to: "1"),
                 .define("AS_USE_MAPKIT", to: "1"),
@@ -53,6 +54,7 @@ let package = Package(
                 .headerSearchPath("tvOS"),
             ],
             cxxSettings: [
+                .define("AS_INITIALIZE_FRAMEWORK_MANUALLY", to: "1"),
                 .define("AS_PIN_REMOTE_IMAGE", to: "1"),
                 .define("AS_USE_VIDEO", to: "1"),
                 .define("AS_USE_MAPKIT", to: "1"),
