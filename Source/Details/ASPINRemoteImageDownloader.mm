@@ -12,6 +12,8 @@
 #if AS_PIN_REMOTE_IMAGE
 #import <AsyncDisplayKit/ASPINRemoteImageDownloader.h>
 
+#import <ImageIO/ImageIO.h>
+
 #import <AsyncDisplayKit/ASAssert.h>
 #import <AsyncDisplayKit/ASThread.h>
 #import <AsyncDisplayKit/ASImageContainerProtocolCategories.h>
@@ -24,11 +26,8 @@
 #define PIN_ANIMATED_AVAILABLE 0
 #endif
 
-#if __has_include(<webp/decode.h>)
+// PIN decodes WebP via ImageIO (iOS 14+), not libwebp — enable unconditionally.
 #define PIN_WEBP_AVAILABLE  1
-#else
-#define PIN_WEBP_AVAILABLE  0
-#endif
 
 #import <PINRemoteImage/PINRemoteImageManager.h>
 #import <PINRemoteImage/NSData+ImageDetectors.h>
@@ -71,6 +70,129 @@ static inline PINRemoteImageManagerPriority PINRemoteImageManagerPriorityWithASI
 }
 
 @end
+
+#pragma mark - APNG (ImageIO-backed ASAnimatedImageProtocol)
+
+// PIN ships PINAPNGAnimatedImage but only behind PIN_APNG, which PIN's Package.swift
+// does not define. We provide an ImageIO-backed implementation here so APNG URLs
+// animate through ASNetworkImageNode the same way GIF and WebP do.
+
+static BOOL ASDataIsAPNG(NSData *data)
+{
+  if (data.length < 16) return NO;
+  const uint8_t *bytes = (const uint8_t *)data.bytes;
+  static const uint8_t pngSignature[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+  if (memcmp(bytes, pngSignature, 8) != 0) return NO;
+
+  // Walk PNG chunks (length:4, type:4, data:length, crc:4) looking for acTL
+  // before the first IDAT/IEND. Presence of acTL is what makes it animated.
+  const uint8_t *p = bytes + 8;
+  const uint8_t *end = bytes + data.length;
+  while (p + 8 <= end) {
+    uint32_t chunkLen = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+    const uint8_t *type = p + 4;
+    if (memcmp(type, "acTL", 4) == 0) return YES;
+    if (memcmp(type, "IDAT", 4) == 0) return NO;
+    if (memcmp(type, "IEND", 4) == 0) return NO;
+    p += 4 + 4 + chunkLen + 4;
+  }
+  return NO;
+}
+
+@interface ASAPNGAnimatedImage : NSObject <ASAnimatedImageProtocol>
+- (instancetype)initWithAnimatedImageData:(NSData *)data;
+@end
+
+@implementation ASAPNGAnimatedImage {
+  CGImageSourceRef _imageSource;
+  size_t _frameCount;
+  size_t _loopCount;
+  CFTimeInterval *_durations;
+  CFTimeInterval _totalDuration;
+  UIImage *_coverImage;
+}
+
+@synthesize coverImageReadyCallback = _coverImageReadyCallback;
+@synthesize playbackReadyCallback = _playbackReadyCallback;
+
+- (instancetype)initWithAnimatedImageData:(NSData *)data
+{
+  if (!(self = [super init])) return nil;
+  if (!ASDataIsAPNG(data)) return nil;
+
+  _imageSource =
+    CGImageSourceCreateWithData((CFDataRef)data,
+                                (CFDictionaryRef)@{(__bridge NSString *)kCGImageSourceShouldCache:
+                                                       (__bridge NSNumber *)kCFBooleanFalse});
+  if (!_imageSource) return nil;
+
+  _frameCount = CGImageSourceGetCount(_imageSource);
+  if (_frameCount < 2) return nil; // not animated — let the static decode path handle it
+
+  NSDictionary *imageProps = (__bridge_transfer NSDictionary *)CGImageSourceCopyProperties(_imageSource, NULL);
+  _loopCount = (size_t)[[imageProps[(__bridge NSString *)kCGImagePropertyPNGDictionary]
+                          objectForKey:(__bridge NSString *)kCGImagePropertyAPNGLoopCount] unsignedLongValue];
+
+  _durations = (CFTimeInterval *)malloc(sizeof(CFTimeInterval) * _frameCount);
+  for (size_t i = 0; i < _frameCount; i++) {
+    NSDictionary *frameProps =
+      (__bridge_transfer NSDictionary *)CGImageSourceCopyPropertiesAtIndex(_imageSource, i, NULL);
+    NSDictionary *pngProps = frameProps[(__bridge NSString *)kCGImagePropertyPNGDictionary];
+    NSNumber *delay = pngProps[(__bridge NSString *)kCGImagePropertyAPNGUnclampedDelayTime]
+                   ?: pngProps[(__bridge NSString *)kCGImagePropertyAPNGDelayTime];
+    CFTimeInterval d = delay ? [delay doubleValue] : 0.1;
+    if (d < 0.02) d = 0.1; // mirror PIN's clamp against absurd frame rates
+    _durations[i] = d;
+    _totalDuration += d;
+  }
+
+  CGImageRef coverRef = CGImageSourceCreateImageAtIndex(_imageSource, 0, NULL);
+  if (coverRef) {
+    _coverImage = [UIImage imageWithCGImage:coverRef];
+    CGImageRelease(coverRef);
+  }
+
+  return self;
+}
+
+- (void)dealloc
+{
+  if (_imageSource) CFRelease(_imageSource);
+  if (_durations) free(_durations);
+}
+
+- (UIImage *)coverImage { return _coverImage; }
+- (BOOL)coverImageReady { return _coverImage != nil; }
+- (CFTimeInterval)totalDuration { return _totalDuration; }
+- (NSUInteger)frameInterval { return 1; }
+- (size_t)loopCount { return _loopCount; }
+- (size_t)frameCount { return _frameCount; }
+- (BOOL)playbackReady { return YES; }
+- (NSError *)error { return nil; }
+
+- (CGImageRef)imageAtIndex:(NSUInteger)index
+{
+  if (index >= _frameCount || _imageSource == NULL) return NULL;
+  CGImageRef ref = CGImageSourceCreateImageAtIndex(_imageSource, index, NULL);
+  if (!ref) return NULL;
+  // Texture's display-link consumer assigns the returned ref directly into
+  // CALayer.contents (via __bridge), so the +1 from Create must be balanced.
+  // Autorelease lets CALayer retain synchronously, then drains ours.
+  return (CGImageRef)CFAutorelease(ref);
+}
+
+- (CFTimeInterval)durationAtIndex:(NSUInteger)index
+{
+  if (index >= _frameCount) return 0;
+  return _durations[index];
+}
+
+- (void)clearAnimatedImageCache { }
+
+- (BOOL)isDataSupported:(NSData *)data { return ASDataIsAPNG(data); }
+
+@end
+
 #endif
 
 // Declare two key methods on PINCache objects, avoiding a direct dependency on PINCache.h
@@ -208,6 +330,9 @@ static dispatch_once_t shared_init_predicate;
 #if PIN_ANIMATED_AVAILABLE
 - (nullable id <ASAnimatedImageProtocol>)animatedImageWithData:(NSData *)animatedImageData
 {
+  if (ASDataIsAPNG(animatedImageData)) {
+    return [[ASAPNGAnimatedImage alloc] initWithAnimatedImageData:animatedImageData];
+  }
   return [[PINCachedAnimatedImage alloc] initWithAnimatedImageData:animatedImageData];
 }
 #endif
@@ -361,11 +486,13 @@ static dispatch_once_t shared_init_predicate;
     return data;
   }
 #if PIN_WEBP_AVAILABLE
-  else if ([data pin_isAnimatedWebP]) {
-      return data;
+  if ([data pin_isAnimatedWebP]) {
+    return data;
   }
 #endif
-    
+  if (ASDataIsAPNG(data)) {
+    return data;
+  }
 #endif
   return nil;
 }

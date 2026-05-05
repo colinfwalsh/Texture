@@ -48,7 +48,7 @@
   __block id <ASAnimatedImageProtocol> previousAnimatedImage = _animatedImage;
   
   _animatedImage = animatedImage;
-  
+
   if (animatedImage != nil) {
     __weak ASImageNode *weakSelf = self;
     if ([animatedImage respondsToSelector:@selector(setCoverImageReadyCallback:)]) {
@@ -57,7 +57,7 @@
         [weakSelf setCoverImageCompleted:coverImage];
       };
     }
-    
+
     animatedImage.playbackReadyCallback = ^{
       // In this case the lock is already gone we have to call the unlocked version therefore
       [weakSelf setShouldAnimate:YES];
@@ -221,20 +221,20 @@
 - (void)_locked_startAnimating
 {
   DISABLED_ASAssertLocked(__instanceLock__);
-  
+
   // It should be safe to call self.interfaceState in this case as it will only grab the lock of the superclass
   if (!ASInterfaceStateIncludesVisible(self.interfaceState)) {
     return;
   }
-  
+
   if (_imageNodeFlags.animatedImagePaused) {
     return;
   }
-  
+
   if (_animatedImage.playbackReady == NO) {
     return;
   }
-  
+
 #if ASAnimatedImageDebug
   NSLog(@"starting animation: %p", self);
 #endif

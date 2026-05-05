@@ -70,6 +70,11 @@
       unsigned int shouldRenderProgressImages:1;
       unsigned int shouldCacheImage:1;
   } _networkImageNodeFlags;
+
+  // Cached animated image so we can pause/resume animation across visible-state
+  // transitions without re-decoding. Cleared when the node leaves preload range
+  // via _locked_cancelDownloadAndClearImageWithResumePossibility:. Lock-protected.
+  id<ASAnimatedImageProtocol> _cachedAnimatedImageForVisibilityPause;
 }
 
 @end
@@ -414,6 +419,13 @@ static std::atomic_bool _useMainThreadDelegateCallbacks(true);
   [super didEnterVisibleState];
   [self _updatePriorityOnDownloaderIfNeeded];
   [self _updateProgressImageBlockOnDownloaderIfNeeded];
+
+  // Restore animation paused in didExitVisibleState. Only re-engages if we still
+  // have a cached driver (cleared on preload exit / cancel/clear paths).
+  ASLockScopeSelf();
+  if (self.animatedImage == nil && _cachedAnimatedImageForVisibilityPause != nil) {
+    [self _locked_setAnimatedImage:_cachedAnimatedImageForVisibilityPause];
+  }
 }
 
 - (void)didExitVisibleState
@@ -421,6 +433,17 @@ static std::atomic_bool _useMainThreadDelegateCallbacks(true);
   [super didExitVisibleState];
   [self _updatePriorityOnDownloaderIfNeeded];
   [self _updateProgressImageBlockOnDownloaderIfNeeded];
+
+  // Pause animation when the node scrolls off-screen but is still inside the
+  // preload range. Without this, animated GIF / WebP drivers keep ticking on
+  // main and contend with foreground scroll work. The cache lets us resume
+  // immediately on visible re-entry without re-downloading or re-decoding.
+  ASLockScopeSelf();
+  id<ASAnimatedImageProtocol> currentAnimatedImage = self.animatedImage;
+  if (currentAnimatedImage != nil) {
+    _cachedAnimatedImageForVisibilityPause = currentAnimatedImage;
+    [self _locked_setAnimatedImage:nil];
+  }
 }
 
 - (void)didExitDisplayState
@@ -565,8 +588,9 @@ static std::atomic_bool _useMainThreadDelegateCallbacks(true);
   DISABLED_ASAssertLocked(__instanceLock__);
   
   [self _locked_cancelImageDownloadWithResumePossibility:storeResume];
-  
+
   [self _locked_setAnimatedImage:nil];
+  _cachedAnimatedImageForVisibilityPause = nil;
   [self _setCurrentImageQuality:0.0];
   [self _setDownloadProgress:0.0];
   [self _locked__setImage:_defaultImage];
@@ -817,6 +841,15 @@ static std::atomic_bool _useMainThreadDelegateCallbacks(true);
               [strongSelf _locked__setImage:newImage];
             }
             strongSelf->_networkImageNodeFlags.imageLoaded = YES;
+
+            // The image was applied while the lock is held on a background thread.
+            // The setNeedsDisplay issued from -[ASImageNode _locked_setImage:] can
+            // race with the layer's display engine and be missed, leaving the node
+            // with a populated `image` but a blank layer. Re-issue setNeedsDisplay
+            // on the main thread once the lock is released.
+            dispatch_async(dispatch_get_main_queue(), ^{
+              [weakSelf setNeedsDisplay];
+            });
           }
           
           strongSelf->_downloadIdentifier = nil;
