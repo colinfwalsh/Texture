@@ -14,6 +14,7 @@
 #import <AsyncDisplayKit/ASTableViewInternal.h>
 #import <AsyncDisplayKit/ASDisplayNode+Subclasses.h>
 #import <AsyncDisplayKit/ASCellNode.h>
+#import <AsyncDisplayKit/ASCellNode+Internal.h>
 #import <AsyncDisplayKit/ASTableNode.h>
 #import <AsyncDisplayKit/ASTableView+Undeprecated.h>
 #import <AsyncDisplayKit/ASInternalHelpers.h>
@@ -60,6 +61,53 @@
   if (_willDeallocBlock) {
     _willDeallocBlock(self);
   }
+}
+
+@end
+
+/// Lets a test choose which cell a row gets, even one that's still displayed, as UIKit sometimes does.
+@interface ASCellReuseTestTableView : ASTestTableView
+/// A window that the table claims to be in, although it isn't.
+@property (nonatomic, nullable) UIWindow *reportedWindow;
+@end
+
+@implementation ASCellReuseTestTableView {
+  BOOL _isPreparingCell;
+  UITableViewCell *_cellToReuse;
+}
+
+- (UIWindow *)window
+{
+  return _reportedWindow ?: [super window];
+}
+
+- (__kindof UITableViewCell *)dequeueReusableCellWithIdentifier:(NSString *)identifier forIndexPath:(NSIndexPath *)indexPath
+{
+  if (!_isPreparingCell) {
+    return [super dequeueReusableCellWithIdentifier:identifier forIndexPath:indexPath];
+  }
+  [_cellToReuse prepareForReuse];
+  return _cellToReuse ?: [self dequeueReusableCellWithIdentifier:identifier];
+}
+
+- (UITableViewCell *)prepareCellForRowAtIndexPath:(NSIndexPath *)indexPath reusing:(nullable UITableViewCell *)cellToReuse
+{
+  _isPreparingCell = YES;
+  _cellToReuse = cellToReuse;
+  UITableViewCell *cell = [(id<UITableViewDataSource>)self tableView:self cellForRowAtIndexPath:indexPath];
+  _isPreparingCell = NO;
+  _cellToReuse = nil;
+  return cell;
+}
+
+- (void)willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)indexPath
+{
+  XCTAssertNoThrow([(id<UITableViewDelegate>)self tableView:self willDisplayCell:cell forRowAtIndexPath:indexPath]);
+}
+
+- (void)didEndDisplayingCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)indexPath
+{
+  XCTAssertNoThrow([(id<UITableViewDelegate>)self tableView:self didEndDisplayingCell:cell forRowAtIndexPath:indexPath]);
 }
 
 @end
@@ -1047,6 +1095,145 @@
   UITableViewCell *uikitCell = [tableView cellForRowAtIndexPath:indexPath];
   BOOL areColorsEqual = CGColorEqualToColor(uikitCell.tintColor.CGColor, UIColor.yellowColor.CGColor);
   XCTAssertTrue(areColorsEqual);
+}
+
+- (void)testThatUIKitPrefetchingIsDisabled
+{
+  ASTableView *tableView = [[ASTableView alloc] initWithFrame:CGRectMake(0, 0, 100, 500) style:UITableViewStylePlain];
+  XCTAssertFalse(tableView.prefetchingEnabled);
+  tableView.prefetchingEnabled = YES;
+  XCTAssertFalse(tableView.prefetchingEnabled);
+}
+
+/// Runs the block with a table and two of its rows that are far below the visible area, so UIKit leaves them alone.
+- (void)performWithCellReuseTableView:(void (^)(ASCellReuseTestTableView *tableView, NSIndexPath *row, NSIndexPath *otherRow))block
+{
+  ASTableViewFilledDataSource *dataSource = [ASTableViewFilledDataSource new];
+  ASCellReuseTestTableView *tableView = [[ASCellReuseTestTableView alloc] initWithFrame:CGRectMake(0, 0, 100, 500) style:UITableViewStylePlain];
+  tableView.asyncDelegate = dataSource;
+  tableView.asyncDataSource = dataSource;
+  [tableView reloadData];
+  [tableView waitUntilAllUpdatesAreCommitted];
+  [tableView layoutIfNeeded];
+  block(tableView, [NSIndexPath indexPathForRow:16 inSection:5], [NSIndexPath indexPathForRow:17 inSection:5]);
+}
+
+- (void)assertRowAtIndexPath:(NSIndexPath *)indexPath isDisplayedInCell:(nullable UITableViewCell *)cell ofTableView:(ASTestTableView *)tableView line:(NSUInteger)line
+{
+  ASCollectionElement *element = [tableView.dataController.visibleMap elementForItemAtIndexPath:indexPath];
+  NSHashTable *visibleElements = [(id<ASRangeControllerDataSource>)tableView visibleElementsForRangeController:tableView.rangeController];
+  XCTAssertNotNil(element.node, @"line %tu", line);
+  XCTAssertEqual([visibleElements containsObject:element], cell != nil, @"line %tu", line);
+  XCTAssertEqual(element.node.scrollView, cell ? tableView : nil, @"line %tu", line);
+  if (cell) {
+    XCTAssertEqual([cell valueForKey:@"node"], element.node, @"line %tu", line);
+    XCTAssertEqualObjects(cell.contentView.subviews, @[ element.node.view ], @"line %tu", line);
+  }
+}
+
+- (void)testDisplayingACellThatIsReusedForAnotherRowBeforeTheEndIsReported
+{
+  [self performWithCellReuseTableView:^(ASCellReuseTestTableView *tableView, NSIndexPath *row, NSIndexPath *otherRow) {
+    UITableViewCell *cell = [tableView prepareCellForRowAtIndexPath:row reusing:nil];
+    [tableView willDisplayCell:cell forRowAtIndexPath:row];
+    [self assertRowAtIndexPath:row isDisplayedInCell:cell ofTableView:tableView line:__LINE__];
+
+    XCTAssertEqual([tableView prepareCellForRowAtIndexPath:otherRow reusing:cell], cell);
+    [tableView willDisplayCell:cell forRowAtIndexPath:otherRow];
+    [tableView didEndDisplayingCell:cell forRowAtIndexPath:row];
+    [self assertRowAtIndexPath:row isDisplayedInCell:nil ofTableView:tableView line:__LINE__];
+    [self assertRowAtIndexPath:otherRow isDisplayedInCell:cell ofTableView:tableView line:__LINE__];
+
+    [tableView didEndDisplayingCell:cell forRowAtIndexPath:otherRow];
+    [self assertRowAtIndexPath:otherRow isDisplayedInCell:nil ofTableView:tableView line:__LINE__];
+  }];
+}
+
+- (void)testDisplayingACellThatIsReusedForTheSameRowBeforeTheEndIsReported
+{
+  [self performWithCellReuseTableView:^(ASCellReuseTestTableView *tableView, NSIndexPath *row, NSIndexPath *otherRow) {
+    UITableViewCell *cell = [tableView prepareCellForRowAtIndexPath:row reusing:nil];
+    [tableView willDisplayCell:cell forRowAtIndexPath:row];
+    XCTAssertEqual([tableView prepareCellForRowAtIndexPath:row reusing:cell], cell);
+    [tableView willDisplayCell:cell forRowAtIndexPath:row];
+
+    [tableView didEndDisplayingCell:cell forRowAtIndexPath:row];
+    [self assertRowAtIndexPath:row isDisplayedInCell:cell ofTableView:tableView line:__LINE__];
+    [tableView didEndDisplayingCell:cell forRowAtIndexPath:row];
+    [self assertRowAtIndexPath:row isDisplayedInCell:nil ofTableView:tableView line:__LINE__];
+  }];
+}
+
+- (void)testDisplayingARowInASecondCellWhileTheFirstStillDisplaysIt
+{
+  [self performWithCellReuseTableView:^(ASCellReuseTestTableView *tableView, NSIndexPath *row, NSIndexPath *otherRow) {
+    // Whichever of the two cells goes first, the row stays in the other one.
+    for (NSNumber *firstCellGoesFirst in @[ @NO, @YES ]) {
+      UITableViewCell *firstCell = [tableView prepareCellForRowAtIndexPath:row reusing:nil];
+      [tableView willDisplayCell:firstCell forRowAtIndexPath:row];
+      UITableViewCell *secondCell = [tableView prepareCellForRowAtIndexPath:row reusing:nil];
+      [tableView willDisplayCell:secondCell forRowAtIndexPath:row];
+      XCTAssertNotEqual(firstCell, secondCell);
+      [self assertRowAtIndexPath:row isDisplayedInCell:secondCell ofTableView:tableView line:__LINE__];
+
+      UITableViewCell *goingCell = firstCellGoesFirst.boolValue ? firstCell : secondCell;
+      UITableViewCell *stayingCell = firstCellGoesFirst.boolValue ? secondCell : firstCell;
+      [tableView didEndDisplayingCell:goingCell forRowAtIndexPath:row];
+      [self assertRowAtIndexPath:row isDisplayedInCell:stayingCell ofTableView:tableView line:__LINE__];
+      [tableView didEndDisplayingCell:stayingCell forRowAtIndexPath:row];
+      [self assertRowAtIndexPath:row isDisplayedInCell:nil ofTableView:tableView line:__LINE__];
+    }
+  }];
+}
+
+- (void)testUnbalancedReportsAboutDisplayingACell
+{
+  [self performWithCellReuseTableView:^(ASCellReuseTestTableView *tableView, NSIndexPath *row, NSIndexPath *otherRow) {
+    UITableViewCell *cell = [tableView prepareCellForRowAtIndexPath:row reusing:nil];
+    [tableView willDisplayCell:cell forRowAtIndexPath:row];
+    [tableView willDisplayCell:cell forRowAtIndexPath:row];
+    [self assertRowAtIndexPath:row isDisplayedInCell:cell ofTableView:tableView line:__LINE__];
+
+    // UIKit can empty the cell first, and can report the end again afterwards.
+    [cell prepareForReuse];
+    [tableView didEndDisplayingCell:cell forRowAtIndexPath:row];
+    [self assertRowAtIndexPath:row isDisplayedInCell:nil ofTableView:tableView line:__LINE__];
+    [tableView didEndDisplayingCell:cell forRowAtIndexPath:row];
+    [self assertRowAtIndexPath:row isDisplayedInCell:nil ofTableView:tableView line:__LINE__];
+  }];
+}
+
+- (void)testThatANodeLeftVisibleOutsideTheHierarchyIsClearedWhenTheTableDeallocates
+{
+  __weak ASCellNode *weakNode = nil;
+  __weak ASTableView *weakTableView = nil;
+  @autoreleasepool {
+    ASTableViewFilledDataSource *dataSource = [ASTableViewFilledDataSource new];
+    ASCellReuseTestTableView *tableView = [[ASCellReuseTestTableView alloc] initWithFrame:CGRectMake(0, 0, 100, 500) style:UITableViewStylePlain];
+    // As the table isn't really in the window, it isn't told that it leaves it, and doesn't update its ranges then.
+    tableView.reportedWindow = [[UIWindow alloc] initWithFrame:tableView.bounds];
+    tableView.asyncDelegate = dataSource;
+    tableView.asyncDataSource = dataSource;
+    [tableView reloadData];
+    [tableView waitUntilAllUpdatesAreCommitted];
+    [tableView layoutIfNeeded];
+
+    // The end of this cell's display is never reported, and the cell isn't in the table.
+    NSIndexPath *row = [NSIndexPath indexPathForRow:16 inSection:5];
+    UITableViewCell *cell = [tableView prepareCellForRowAtIndexPath:row reusing:nil];
+    [tableView willDisplayCell:cell forRowAtIndexPath:row];
+    [tableView.rangeController updateRanges];
+    ASCellNode *node = [tableView.dataController.visibleMap elementForItemAtIndexPath:row].node;
+    XCTAssertTrue(node.isVisible);
+    XCTAssertFalse(node.isInHierarchy);
+
+    weakNode = node;
+    weakTableView = tableView;
+  }
+  [self expectationForPredicate:[NSPredicate predicateWithBlock:^BOOL(id object, NSDictionary *bindings) {
+    return weakTableView == nil && weakNode == nil;
+  }] evaluatedWithObject:self handler:nil];
+  [self waitForExpectationsWithTimeout:5 handler:nil];
 }
 
 - (void)testAllPendingStatePropertiesTransferredToView {

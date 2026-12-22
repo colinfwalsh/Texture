@@ -95,6 +95,20 @@ static UIApplicationState __ApplicationState = UIApplicationStateActive;
   if (_didRegisterForNodeDisplayNotifications) {
     [[NSNotificationCenter defaultCenter] removeObserver:self name:ASRenderingEngineDidDisplayScheduledNodesNotification object:nil];
   }
+
+  // The visible bit of our nodes is only cleared by our own updates and when their views leave the hierarchy. UIKit can
+  // take a cell out of the hierarchy before it reports the end of its display, which leaves a node with neither.
+  // As in -[ASDisplayNode didExitHierarchy], retain the nodes for one runloop, so they are cleared before they deallocate.
+  NSHashTable<ASCellNode *> *visibleNodes = _visibleNodes;
+  if (visibleNodes.count > 0) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      for (ASCellNode *node in visibleNodes) {
+        if (node.isVisible && !node.isInHierarchy) {
+          [node exitInterfaceState:ASInterfaceStateVisible];
+        }
+      }
+    });
+  }
 }
 
 #pragma mark - Core visible node range management API

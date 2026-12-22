@@ -78,10 +78,24 @@ static NSString * const kCellReuseIdentifier = @"_ASTableViewCell";
 @property (nonatomic, weak) id<_ASTableViewCellDelegate> delegate;
 @property (nonatomic, readonly) ASCellNode *node;
 @property (nonatomic) ASCollectionElement *element;
+/// The elements UIKit has said this cell will display and hasn't yet said it stopped displaying, oldest first.
+/// There can be more than one, because UIKit can reuse a cell before it reports the end of what the cell displayed,
+/// and the same one can be in here twice, because UIKit can reuse a cell for the row that it already displays.
+@property (nonatomic, readonly) NSMutableArray<ASCollectionElement *> *displayedElements;
+/// Whether UIKit has said that this cell will display its current element.
+@property (nonatomic) BOOL displaysElement;
 @end
 
 @implementation _ASTableViewCell
 // TODO add assertions to prevent use of view-backed UITableViewCell properties (eg .textLabel)
+
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier
+{
+  if (self = [super initWithStyle:style reuseIdentifier:reuseIdentifier]) {
+    _displayedElements = [[NSMutableArray alloc] init];
+  }
+  return self;
+}
 
 - (void)layoutSubviews
 {
@@ -104,6 +118,7 @@ static NSString * const kCellReuseIdentifier = @"_ASTableViewCell";
 - (void)setElement:(ASCollectionElement *)element
 {
   _element = element;
+  _displaysElement = NO;
   ASCellNode *node = element.node;
   
   if (node) {
@@ -196,6 +211,7 @@ static NSString * const kCellReuseIdentifier = @"_ASTableViewCell";
   
   // CountedSet because UIKit may display the same element in multiple cells e.g. during animations.
   NSCountedSet<ASCollectionElement *> *_visibleElements;
+  NSHashTable<_ASTableViewCell *> *_displayedCells;
   
   NSHashTable<ASCellNode *> *_cellsForLayoutUpdates;
 
@@ -334,6 +350,7 @@ static NSString * const kCellReuseIdentifier = @"_ASTableViewCell";
   _leadingScreensForBatching = 2.0;
   _batchContext = [[ASBatchContext alloc] init];
   _visibleElements = [[NSCountedSet alloc] init];
+  _displayedCells = [NSHashTable weakObjectsHashTable];
   
   _automaticallyAdjustsContentOffset = NO;
   
@@ -351,6 +368,11 @@ static NSString * const kCellReuseIdentifier = @"_ASTableViewCell";
   super.estimatedRowHeight = 0.0;
   super.estimatedSectionHeaderHeight = 0.0;
   super.estimatedSectionFooterHeight = 0.0;
+
+  // Disable UITableView's cell prefetching (iOS 15). Use super, because self disables this method. We already prepare
+  // nodes ahead of time, and UIKit can keep a prefetched cell for one row after we have reused it for another, for
+  // example once VoiceOver has asked for rows that are off screen. It then displays the cell for the wrong row.
+  super.prefetchingEnabled = NO;
   
   return self;
 }
@@ -1016,7 +1038,13 @@ static NSString * const kCellReuseIdentifier = @"_ASTableViewCell";
   ASCollectionElement *element = cell.element;
   if (element) {
     ASDisplayNodeAssertTrue([_dataController.visibleMap elementForItemAtIndexPath:indexPath] == element);
-    [_visibleElements addObject:element];
+    // UIKit can say this more than once before it reports the end, which it then does only once.
+    if (!cell.displaysElement) {
+      cell.displaysElement = YES;
+      [cell.displayedElements addObject:element];
+      [_displayedCells addObject:cell];
+      [_visibleElements addObject:element];
+    }
   } else {
     ASDisplayNodeAssert(NO, @"Unexpected nil element for willDisplayCell: %@, %@, %@", cell, self, indexPath);
     return;
@@ -1046,15 +1074,49 @@ static NSString * const kCellReuseIdentifier = @"_ASTableViewCell";
   }
 }
 
+/// A cell that currently displays the element. If there is more than one, prefers the one that has the node's view.
+- (nullable _ASTableViewCell *)_displayedCellForElement:(ASCollectionElement *)element
+{
+  if ([_visibleElements countForObject:element] == 0) {
+    return nil;
+  }
+  _ASTableViewCell *result = nil;
+  UIView *contentView = element.node.nodeLoaded ? element.node.view.superview : nil;
+  for (_ASTableViewCell *cell in _displayedCells) {
+    if (cell.displaysElement && cell.element == element) {
+      result = cell;
+      if (cell.contentView == contentView) {
+        break;
+      }
+    }
+  }
+  return result;
+}
+
 - (void)tableView:(UITableView *)tableView didEndDisplayingCell:(_ASTableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)indexPath
 {
   // Retrieve the element from cell instead of visible map because at this point visible map could have been updated and no longer holds the element.
-  ASCollectionElement *element = cell.element;
-  if (element) {
-    [_visibleElements removeObject:element];
-  } else {
-    ASDisplayNodeAssert(NO, @"Unexpected nil element for didEndDisplayingCell: %@, %@, %@", cell, self, indexPath);
+  // Don't use the cell's current element, because the cell may have been emptied or reused for another row already.
+  NSMutableArray<ASCollectionElement *> *displayedElements = cell.displayedElements;
+  if (displayedElements.count == 0) {
+    // UIKit can report the same end more than once.
     return;
+  }
+  NSUInteger index = 0;
+  if (displayedElements.count > 1) {
+    ASCollectionElement *elementAtIndexPath = [_dataController.visibleMap elementForItemAtIndexPath:indexPath];
+    index = elementAtIndexPath ? [displayedElements indexOfObjectIdenticalTo:elementAtIndexPath] : NSNotFound;
+    if (index == NSNotFound) {
+      index = 0;
+    }
+  }
+  ASCollectionElement *element = displayedElements[index];
+  [displayedElements removeObjectAtIndex:index];
+  [_visibleElements removeObject:element];
+  if (displayedElements.count == 0) {
+    cell.displaysElement = NO;
+    [_displayedCells removeObject:cell];
+    [_cellsForVisibilityUpdates removeObject:cell];
   }
 
   ASCellNode *cellNode = element.node;
@@ -1062,6 +1124,14 @@ static NSString * const kCellReuseIdentifier = @"_ASTableViewCell";
   [_rangeController setNeedsUpdate];
 
   ASDisplayNodeAssertNotNil(cellNode, @"Expected node associated with removed cell not to be nil.");
+
+  if (_ASTableViewCell *displayedCell = [self _displayedCellForElement:element]) {
+    // UIKit can prepare a second cell for a row while the first one is still displayed. The row is still on screen, so
+    // make sure that its node is too.
+    [_rangeController configureContentView:displayedCell.contentView forCellNode:cellNode];
+    return;
+  }
+
   if (_asyncDelegateFlags.tableNodeDidEndDisplayingNodeForRow) {
     if (ASTableNode *tableNode = self.tableNode) {
     	[_asyncDelegate tableNode:tableNode didEndDisplayingRowWithNode:cellNode];
@@ -1073,8 +1143,6 @@ static NSString * const kCellReuseIdentifier = @"_ASTableViewCell";
 #pragma clang diagnostic pop
   }
 
-  [_cellsForVisibilityUpdates removeObject:cell];
-  
   cellNode.scrollView = nil;
 }
 
@@ -2033,6 +2101,13 @@ static NSString * const kCellReuseIdentifier = @"_ASTableViewCell";
   if (self.superview == nil) {
     _keepalive_node = nil;
   }
+}
+
+#pragma mark - UITableView dead-end intercepts
+
+- (void)setPrefetchingEnabled:(BOOL)prefetchingEnabled
+{
+  return;
 }
 
 #pragma mark - Accessibility overrides
