@@ -79,7 +79,7 @@ Pod::Spec.new do |spec|
   spec.subspec 'Video' do |video|
     video.ios.deployment_target = ios_deployment_target
     video.tvos.deployment_target = tvos_deployment_target
-    video.frameworks = ['AVFoundation', 'CoreMedia']
+    video.frameworks = ['AVFoundation', 'CoreMedia', 'CoreVideo', 'Metal']
     video.xcconfig = { 'GCC_PREPROCESSOR_DEFINITIONS' => '$(inherited) AS_USE_VIDEO=1' }
     video.dependency 'Texture/Core'
   end

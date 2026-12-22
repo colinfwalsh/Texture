@@ -18,6 +18,8 @@
 #import <AsyncDisplayKit/ASEqualityHelpers.h>
 #import <AsyncDisplayKit/ASInternalHelpers.h>
 
+#import "ASVideoMetalRenderer.h"
+
 static BOOL ASAssetIsEqual(AVAsset *asset1, AVAsset *asset2) {
   return ASObjectIsEqual(asset1, asset2)
   || ([asset1 isKindOfClass:[AVURLAsset class]]
@@ -115,11 +117,14 @@ static NSString * const kRate = @"rate";
 {
   ASVideoNode * __weak weakSelf = self;
 
-  return [[ASDisplayNode alloc] initWithLayerBlock:^CALayer *{
-    AVPlayerLayer *playerLayer = [[AVPlayerLayer alloc] init];
-    playerLayer.player = weakSelf.player;
-    playerLayer.videoGravity = weakSelf.gravity;
-    return playerLayer;
+  return [[ASDisplayNode alloc] initWithViewBlock:^UIView *{
+    ASVideoMetalRenderer *renderer = [[ASVideoMetalRenderer alloc] initWithFrame:CGRectZero];
+    if (renderer == nil) {
+      return [[UIView alloc] init];
+    }
+    NSString *gravity = weakSelf.gravity;
+    renderer.videoGravity = gravity ?: AVLayerVideoGravityResizeAspect;
+    return renderer;
   }];
 }
 
@@ -143,40 +148,69 @@ static NSString * const kRate = @"rate";
 
 - (void)prepareToPlayAsset:(AVAsset *)asset withKeys:(NSArray<NSString *> *)requestedKeys
 {
-  ASDisplayNodeAssertMainThread();
-  
   for (NSString *key in requestedKeys) {
     NSError *error = nil;
     AVKeyValueStatus keyStatus = [asset statusOfValueForKey:key error:&error];
     if (keyStatus == AVKeyValueStatusFailed) {
       NSLog(@"Asset loading failed with error: %@", error);
-      if (_delegateFlags.delegateVideoNodeDidFailToLoadValueForKey) {
-        [self.delegate videoNode:self didFailToLoadValueForKey:key asset:asset error:error];
-      }
+      __weak __typeof(self) weakSelf = self;
+      ASPerformBlockOnMainThread(^{
+        __strong __typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf && strongSelf->_delegateFlags.delegateVideoNodeDidFailToLoadValueForKey) {
+          [strongSelf.delegate videoNode:strongSelf didFailToLoadValueForKey:key asset:asset error:error];
+        }
+      });
     }
   }
-  
+
   if ([asset isPlayable] == NO) {
     NSLog(@"Asset is not playable.");
     return;
   }
 
-  AVPlayerItem *playerItem = [self constructPlayerItem];
-  [self setCurrentItem:playerItem];
-  
-  if (_player != nil) {
-    [_player replaceCurrentItemWithPlayerItem:playerItem];
-  } else {
-    self.player = [AVPlayer playerWithPlayerItem:playerItem];
-  }
+  // Build AVPlayerItem + AVPlayer on a background queue. Hop back to main only
+  // for KVO installation (setCurrentItem/setPlayer), delegate notification, and
+  // placeholder generation — all of which touch UIKit/observer state that must
+  // run on main.
+  __weak __typeof(self) weakSelf = self;
+  ASPerformBlockOnBackgroundThread(^{
+    __strong __typeof(weakSelf) strongSelf = weakSelf;
+    if (!strongSelf) { return; }
 
-  if (_delegateFlags.delegateVideoNodeDidSetCurrentItem) {
-    [self.delegate videoNode:self didSetCurrentItem:playerItem];
-  }
+    AVPlayerItem *playerItem = nil;
+    {
+      ASLockScope(strongSelf);
+      if (strongSelf->_assetURL != nil) {
+        playerItem = [[AVPlayerItem alloc] initWithURL:strongSelf->_assetURL];
+        strongSelf->_asset = [playerItem asset];
+      } else {
+        playerItem = [[AVPlayerItem alloc] initWithAsset:strongSelf->_asset];
+      }
+      playerItem.videoComposition = strongSelf->_videoComposition;
+      playerItem.audioMix = strongSelf->_audioMix;
+    }
 
-  if (self.image == nil && self.URL == nil) {
-    [self generatePlaceholderImage];
-  }
+    AVPlayer *replacement = nil;
+    if (strongSelf.player == nil) {
+      replacement = [AVPlayer playerWithPlayerItem:playerItem];
+      replacement.muted = strongSelf.muted;
+    }
+
+    ASPerformBlockOnMainThread(^{
+      [strongSelf setCurrentItem:playerItem];
+      if (replacement != nil) {
+        strongSelf.player = replacement;
+      } else {
+        [strongSelf.player replaceCurrentItemWithPlayerItem:playerItem];
+      }
+      if (strongSelf->_delegateFlags.delegateVideoNodeDidSetCurrentItem) {
+        [strongSelf.delegate videoNode:strongSelf didSetCurrentItem:playerItem];
+      }
+      if (strongSelf.image == nil && strongSelf.URL == nil) {
+        [strongSelf generatePlaceholderImage];
+      }
+    });
+  });
 }
 
 - (void)addPlayerItemObservers:(AVPlayerItem *)playerItem
@@ -247,7 +281,7 @@ static NSString * const kRate = @"rate";
 - (void)layout
 {
   [super layout];
-  // The _playerNode wraps AVPlayerLayer, and therefore should extend across the entire bounds.
+  // The _playerNode wraps the Metal renderer view; extend it across our bounds.
   _playerNode.frame = self.bounds;
 }
 
@@ -333,7 +367,7 @@ static NSString * const kRate = @"rate";
           self.playerState = ASVideoNodePlayerStateReadyToPlay;
           if (_shouldBePlaying && ASInterfaceStateIncludesVisible(self.interfaceState)) {
             l.unlock();
-            [self play];
+            ASPerformBlockOnMainThread(^{ [self play]; });
             l.lock();
           }
         }
@@ -354,11 +388,11 @@ static NSString * const kRate = @"rate";
       }
       if (_shouldBePlaying && (_shouldAggressivelyRecoverFromStall || likelyToKeepUp) && ASInterfaceStateIncludesVisible(self.interfaceState)) {
         if (self.playerState == ASVideoNodePlayerStateLoading && _delegateFlags.delegateVideoNodeDidRecoverFromStall) {
-          [self.delegate videoNodeDidRecoverFromStall:self];
+          ASPerformBlockOnMainThread(^{ [self.delegate videoNodeDidRecoverFromStall:self]; });
         }
-        
+
         l.unlock();
-        [self play]; // autoresume after buffer catches up
+        ASPerformBlockOnMainThread(^{ [self play]; }); // autoresume after buffer catches up
         // NOTE: Early return without re-locking.
         return;
       }
@@ -439,14 +473,26 @@ static NSString * const kRate = @"rate";
 - (void)didExitPreloadState
 {
   [super didExitPreloadState];
-  
+
+  ASVideoMetalRenderer *renderer = nil;
   {
     ASLockScopeSelf();
 
-    self.player = nil;
-    self.currentItem = nil;
+    self.player = nil;       // also removes player observers
+    self.currentItem = nil;  // also removes item observers and detaches renderer if loaded
     self.playerState = ASVideoNodePlayerStateUnknown;
+
+    if (_playerNode.isNodeLoaded) {
+      UIView *view = _playerNode.view;
+      if ([view isKindOfClass:[ASVideoMetalRenderer class]]) {
+        renderer = (ASVideoMetalRenderer *)view;
+      }
+    }
   }
+  // Defensive: -detach is idempotent — calls -stopRendering, removes the
+  // AVPlayerItemVideoOutput, and releases the CVMetalTextureCache. Covers
+  // the case where -setCurrentItem:nil ran before the player node loaded.
+  [renderer detach];
 }
 
 - (void)didEnterVisibleState
@@ -472,15 +518,21 @@ static NSString * const kRate = @"rate";
 - (void)didExitVisibleState
 {
   [super didExitVisibleState];
-  
+
   ASLockScopeSelf();
-  
+
   if (_shouldBePlaying) {
-    [self pause];
+    [self pause];  // -pause also stops the renderer's display link
     if (_player != nil && CMTIME_IS_VALID(_player.currentTime)) {
       _lastPlaybackTime = _player.currentTime;
     }
     _shouldBePlaying = YES;
+  } else if (_playerNode.isNodeLoaded) {
+    // Even if not actively playing, stop the display link to save CPU while off-screen.
+    UIView *view = _playerNode.view;
+    if ([view isKindOfClass:[ASVideoMetalRenderer class]]) {
+      [(ASVideoMetalRenderer *)view stopRendering];
+    }
   }
 }
 
@@ -592,8 +644,10 @@ static NSString * const kRate = @"rate";
 
 - (AVPlayerLayer *)playerLayer
 {
-  ASLockScopeSelf();
-  return (AVPlayerLayer *)_playerNode.layer;
+  // ASVideoNode no longer renders via AVPlayerLayer; frames come through
+  // an AVPlayerItemVideoOutput → CAMetalLayer pipeline. The property is
+  // kept for binary compatibility but always returns nil.
+  return nil;
 }
 
 - (void)setDelegate:(id<ASVideoNodeDelegate>)delegate
@@ -623,13 +677,16 @@ static NSString * const kRate = @"rate";
   if (!gravity) {
     gravity = AVLayerVideoGravityResizeAspect;
   }
-  
+
   if (!ASCompareAssignObjects(_gravity, gravity)) {
     return;
   }
-  
+
   if (_playerNode.isNodeLoaded) {
-    ((AVPlayerLayer *)_playerNode.layer).videoGravity = gravity;
+    UIView *view = _playerNode.view;
+    if ([view isKindOfClass:[ASVideoMetalRenderer class]]) {
+      ((ASVideoMetalRenderer *)view).videoGravity = gravity;
+    }
   }
   self.contentMode = ASContentModeFromVideoGravity(gravity);
   _gravity = gravity;
@@ -680,8 +737,17 @@ static NSString * const kRate = @"rate";
 
     [self setNeedsLayout];
   }
-  
-  
+
+  // Make sure the renderer is attached to the current item and pumping frames.
+  if (_playerNode.isNodeLoaded && _currentPlayerItem) {
+    UIView *view = _playerNode.view;
+    if ([view isKindOfClass:[ASVideoMetalRenderer class]]) {
+      ASVideoMetalRenderer *renderer = (ASVideoMetalRenderer *)view;
+      [renderer attachToPlayerItem:_currentPlayerItem];
+      [renderer startRendering];
+    }
+  }
+
   [_player play];
   _shouldBePlaying = YES;
 }
@@ -698,6 +764,12 @@ static NSString * const kRate = @"rate";
     return;
   }
   [_player pause];
+  if (_playerNode.isNodeLoaded) {
+    UIView *view = _playerNode.view;
+    if ([view isKindOfClass:[ASVideoMetalRenderer class]]) {
+      [(ASVideoMetalRenderer *)view stopRendering];
+    }
+  }
   _shouldBePlaying = NO;
 }
 
@@ -800,6 +872,20 @@ static NSString * const kRate = @"rate";
   if (currentItem != nil) {
     [self addPlayerItemObservers:currentItem];
   }
+
+  // If the renderer is already loaded, swap its attachment in lockstep with
+  // the item change. If not, -play will attach when it constructs the node.
+  if (_playerNode.isNodeLoaded) {
+    UIView *view = _playerNode.view;
+    if ([view isKindOfClass:[ASVideoMetalRenderer class]]) {
+      ASVideoMetalRenderer *renderer = (ASVideoMetalRenderer *)view;
+      if (currentItem != nil) {
+        [renderer attachToPlayerItem:currentItem];
+      } else {
+        [renderer detach];
+      }
+    }
+  }
 }
 
 - (ASDisplayNode *)playerNode
@@ -826,7 +912,8 @@ static NSString * const kRate = @"rate";
 
   _player = player;
   player.muted = _muted;
-  ((AVPlayerLayer *)_playerNode.layer).player = player;
+  // The renderer pulls frames from the AVPlayerItem via its
+  // AVPlayerItemVideoOutput; it does not need a reference to the AVPlayer.
 
   if (player != nil) {
     [self addPlayerObservers:player];
@@ -851,6 +938,21 @@ static NSString * const kRate = @"rate";
 {
   [self removePlayerItemObservers:_currentPlayerItem];
   [self removePlayerObservers:_player];
+
+  // Belt-and-suspenders: covers short-lived cells torn down before
+  // -didExitPreloadState ran. Hop to main since -detach touches the
+  // CADisplayLink and the renderer's UIView.
+  ASDisplayNode *playerNode = _playerNode;
+  if (playerNode != nil) {
+    ASPerformBlockOnMainThread(^{
+      if (playerNode.isNodeLoaded) {
+        UIView *view = playerNode.view;
+        if ([view isKindOfClass:[ASVideoMetalRenderer class]]) {
+          [(ASVideoMetalRenderer *)view detach];
+        }
+      }
+    });
+  }
 
   NSNotificationCenter *notificationCenter = [NSNotificationCenter defaultCenter];
   [notificationCenter removeObserver:self name:UIApplicationDidBecomeActiveNotification object:nil];

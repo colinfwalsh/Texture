@@ -84,6 +84,8 @@ let package = Package(
                 .linkedFramework("CoreText"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("CoreMedia"),
+                .linkedFramework("CoreVideo"),
+                .linkedFramework("Metal"),
                 .linkedFramework("MapKit", .when(platforms: [.iOS])),
                 .linkedFramework("CoreLocation", .when(platforms: [.iOS])),
                 .linkedFramework("Photos"),

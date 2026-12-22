@@ -60,7 +60,8 @@ NS_ASSUME_NONNULL_BEGIN
 // TODO: copy
 @property (nullable, readonly) AVPlayerItem *currentItem;
 
-@property (nullable, nonatomic, readonly) AVPlayerLayer *playerLayer;
+@property (nullable, nonatomic, readonly) AVPlayerLayer *playerLayer
+    DEPRECATED_MSG_ATTRIBUTE("ASVideoNode no longer uses AVPlayerLayer; this returns nil.");
 
 
 /**
